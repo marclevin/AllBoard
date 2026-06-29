@@ -1,0 +1,63 @@
+/* Global, simplicity-first styling (§10). Neutral board background, light/dark aware. */
+:root {
+  --bg: #f4f4f5;
+  --surface: #ffffff;
+  --surface-2: #ececee;
+  --border: #d4d4d8;
+  --text: #1f1f23;
+  --text-muted: #6b6b73;
+  --accent: #3b82f6;
+  --scratch: #d97706;
+  --canvas-bg: #fafafa;
+  --grid: #e3e3e7;
+
+  font-family: Inter, "Segoe UI", Avenir, Helvetica, Arial, sans-serif;
+  font-size: 14px;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1b1f;
+    --surface: #242429;
+    --surface-2: #2d2d33;
+    --border: #3a3a42;
+    --text: #ececee;
+    --text-muted: #9a9aa3;
+    --accent: #60a5fa;
+    --scratch: #f59e0b;
+    --canvas-bg: #18181b;
+    --grid: #2a2a30;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+button {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

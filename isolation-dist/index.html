@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>AllBoard IPC Isolation</title>
+  </head>
+  <body>
+    <!--
+      Tauri Isolation Pattern application (§13 security).
+      This document runs in a sandboxed iframe and intercepts every IPC
+      message before it reaches the Rust backend. Keep it tiny and trusted.
+    -->
+    <script src="index.js"></script>
+  </body>
+</html>
