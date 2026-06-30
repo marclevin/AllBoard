@@ -8,7 +8,7 @@ use crate::assets::AssetStore;
 use crate::clipboard::{self, PastePayload};
 use crate::db::Db;
 use crate::error::AppResult;
-use crate::models::{Board, BoardContents, BoardKind, Item};
+use crate::models::{Annotation, Board, BoardContents, BoardKind, Item};
 
 /// Clamp an image's initial on-board size to a sensible default box (world px).
 fn fit_size(w: f64, h: f64, max_w: f64, max_h: f64) -> (f64, f64) {
@@ -84,4 +84,63 @@ pub fn update_item(
 #[tauri::command]
 pub fn delete_item(db: State<'_, Db>, item_id: String) -> AppResult<()> {
     db.delete_item(&item_id)
+}
+
+// --- M2: text edit, crop, restore, annotations -------------------------------
+
+#[tauri::command]
+pub fn update_item_text(db: State<'_, Db>, item_id: String, text: String) -> AppResult<Item> {
+    db.update_item_text(&item_id, &text)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn crop_image(
+    db: State<'_, Db>,
+    item_id: String,
+    crop_x: Option<f64>,
+    crop_y: Option<f64>,
+    crop_w: Option<f64>,
+    crop_h: Option<f64>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> AppResult<()> {
+    db.crop_image(&item_id, crop_x, crop_y, crop_w, crop_h, x, y, w, h)
+}
+
+#[tauri::command]
+pub fn restore_item(db: State<'_, Db>, item: Item) -> AppResult<()> {
+    db.restore_item(&item)
+}
+
+#[tauri::command]
+pub fn add_annotation(db: State<'_, Db>, board_id: String, shape: String) -> AppResult<Annotation> {
+    db.add_annotation(&board_id, &shape)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn update_annotation(
+    db: State<'_, Db>,
+    annotation_id: String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: String,
+    z: i64,
+) -> AppResult<()> {
+    db.update_annotation(&annotation_id, x, y, w, h, &color, z)
+}
+
+#[tauri::command]
+pub fn delete_annotation(db: State<'_, Db>, annotation_id: String) -> AppResult<()> {
+    db.delete_annotation(&annotation_id)
+}
+
+#[tauri::command]
+pub fn restore_annotation(db: State<'_, Db>, annotation: Annotation) -> AppResult<()> {
+    db.restore_annotation(&annotation)
 }

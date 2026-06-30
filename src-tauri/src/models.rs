@@ -52,6 +52,10 @@ pub struct Item {
     pub z: i64,
     pub asset_id: Option<String>,
     pub text_content: Option<String>,
+    pub crop_x: Option<f64>,
+    pub crop_y: Option<f64>,
+    pub crop_w: Option<f64>,
+    pub crop_h: Option<f64>,
 }
 
 /// A highlight overlay (`ellipse | rect`) drawn above content.

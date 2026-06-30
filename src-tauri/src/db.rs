@@ -63,6 +63,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX idx_items_board ON items(board_id);
     CREATE INDEX idx_annotations_board ON annotations(board_id);
     "#,
+    // v2 — non-destructive crop rect in ORIGINAL ASSET PIXELS (§9.5/§12.5).
+    // All NULL == uncropped / non-image. No DEFAULT; no table-level CHECK (ALTER can't add one).
+    r#"
+    ALTER TABLE items ADD COLUMN crop_x REAL;
+    ALTER TABLE items ADD COLUMN crop_y REAL;
+    ALTER TABLE items ADD COLUMN crop_w REAL;
+    ALTER TABLE items ADD COLUMN crop_h REAL;
+    "#,
 ];
 
 pub struct Db(Mutex<Connection>);
@@ -180,7 +188,8 @@ impl Db {
             })?;
 
         let mut items_stmt = conn.prepare(
-            "SELECT id, board_id, type, x, y, w, h, z, asset_id, text_content
+            "SELECT id, board_id, type, x, y, w, h, z, asset_id, text_content,
+                    crop_x, crop_y, crop_w, crop_h
              FROM items WHERE board_id = ?1 ORDER BY z ASC",
         )?;
         let items = items_stmt
@@ -196,6 +205,10 @@ impl Db {
                     z: row.get(7)?,
                     asset_id: row.get(8)?,
                     text_content: row.get(9)?,
+                    crop_x: row.get(10)?,
+                    crop_y: row.get(11)?,
+                    crop_w: row.get(12)?,
+                    crop_h: row.get(13)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -341,6 +354,10 @@ impl Db {
             z,
             asset_id: Some(asset_id),
             text_content: None,
+            crop_x: None,
+            crop_y: None,
+            crop_w: None,
+            crop_h: None,
         })
     }
 
@@ -373,6 +390,10 @@ impl Db {
             z,
             asset_id: None,
             text_content: Some(text.to_string()),
+            crop_x: None,
+            crop_y: None,
+            crop_w: None,
+            crop_h: None,
         })
     }
 
@@ -400,6 +421,251 @@ impl Db {
     pub fn delete_item(&self, item_id: &str) -> AppResult<()> {
         let conn = self.lock()?;
         conn.execute("DELETE FROM items WHERE id = ?1", [item_id])?;
+        Ok(())
+    }
+
+    // --- M2: text edit, crop, restore, annotations ---------------------------
+
+    /// Edit a text/link item's content and return the canonical row. NotFound if
+    /// the id is missing or not a text/link item (guards against stale image ids).
+    pub fn update_item_text(&self, item_id: &str, text: &str) -> AppResult<Item> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "UPDATE items SET text_content = ?2 WHERE id = ?1 AND type IN ('text','link')",
+            params![item_id, text],
+        )?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("item {item_id}")));
+        }
+        Self::touch_board_for_item(&conn, item_id)?;
+        let item = conn.query_row(
+            "SELECT id, board_id, type, x, y, w, h, z, asset_id, text_content,
+                    crop_x, crop_y, crop_w, crop_h
+             FROM items WHERE id = ?1",
+            [item_id],
+            |row| {
+                Ok(Item {
+                    id: row.get(0)?,
+                    board_id: row.get(1)?,
+                    item_type: row.get(2)?,
+                    x: row.get(3)?,
+                    y: row.get(4)?,
+                    w: row.get(5)?,
+                    h: row.get(6)?,
+                    z: row.get(7)?,
+                    asset_id: row.get(8)?,
+                    text_content: row.get(9)?,
+                    crop_x: row.get(10)?,
+                    crop_y: row.get(11)?,
+                    crop_w: row.get(12)?,
+                    crop_h: row.get(13)?,
+                })
+            },
+        )?;
+        Ok(item)
+    }
+
+    /// Atomically persist a crop rect (asset px; all-None == clear/uncropped) and
+    /// the item's new geometry box under one lock. NotFound if the id is missing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crop_image(
+        &self,
+        item_id: &str,
+        crop_x: Option<f64>,
+        crop_y: Option<f64>,
+        crop_w: Option<f64>,
+        crop_h: Option<f64>,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> AppResult<()> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "UPDATE items
+                SET crop_x = ?2, crop_y = ?3, crop_w = ?4, crop_h = ?5,
+                    x = ?6, y = ?7, w = ?8, h = ?9
+             WHERE id = ?1",
+            params![item_id, crop_x, crop_y, crop_w, crop_h, x, y, w, h],
+        )?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("item {item_id}")));
+        }
+        Self::touch_board_for_item(&conn, item_id)?;
+        Ok(())
+    }
+
+    /// Idempotently re-insert a full item row (undo of delete, redo of paste).
+    /// Never touches the asset row, so blobs survive undo/redo round-trips.
+    pub fn restore_item(&self, item: &Item) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO items
+                (id, board_id, type, x, y, w, h, z, asset_id, text_content,
+                 crop_x, crop_y, crop_w, crop_h)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                board_id = excluded.board_id,
+                type = excluded.type,
+                x = excluded.x,
+                y = excluded.y,
+                w = excluded.w,
+                h = excluded.h,
+                z = excluded.z,
+                asset_id = excluded.asset_id,
+                text_content = excluded.text_content,
+                crop_x = excluded.crop_x,
+                crop_y = excluded.crop_y,
+                crop_w = excluded.crop_w,
+                crop_h = excluded.crop_h",
+            params![
+                item.id,
+                item.board_id,
+                item.item_type,
+                item.x,
+                item.y,
+                item.w,
+                item.h,
+                item.z,
+                item.asset_id,
+                item.text_content,
+                item.crop_x,
+                item.crop_y,
+                item.crop_w,
+                item.crop_h,
+            ],
+        )?;
+        Self::touch_board(&conn, &item.board_id)?;
+        Ok(())
+    }
+
+    fn next_annotation_z(conn: &Connection, board_id: &str) -> AppResult<i64> {
+        Ok(conn.query_row(
+            "SELECT COALESCE(MAX(z), 0) + 1 FROM annotations WHERE board_id = ?1",
+            [board_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn annotation_place_offset(conn: &Connection, board_id: &str) -> AppResult<f64> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM annotations WHERE board_id = ?1",
+            [board_id],
+            |r| r.get(0),
+        )?;
+        Ok((count % 8) as f64 * 24.0)
+    }
+
+    /// Create a highlight annotation with a default centred box and palette color.
+    pub fn add_annotation(&self, board_id: &str, shape: &str) -> AppResult<Annotation> {
+        let conn = self.lock()?;
+        let off = Self::annotation_place_offset(&conn, board_id)?;
+        let z = Self::next_annotation_z(&conn, board_id)?;
+        let (w, h) = (180.0, 120.0);
+        let (x, y) = (-90.0 + off, -60.0 + off);
+        let color = "#E5484D".to_string();
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO annotations (id, board_id, shape, x, y, w, h, color, z)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, board_id, shape, x, y, w, h, color, z],
+        )?;
+        Self::touch_board(&conn, board_id)?;
+        Ok(Annotation {
+            id,
+            board_id: board_id.to_string(),
+            shape: shape.to_string(),
+            x,
+            y,
+            w,
+            h,
+            color,
+            z,
+        })
+    }
+
+    /// Persist an annotation move/resize/recolor/z-order change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_annotation(
+        &self,
+        annotation_id: &str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        color: &str,
+        z: i64,
+    ) -> AppResult<()> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "UPDATE annotations SET x = ?2, y = ?3, w = ?4, h = ?5, color = ?6, z = ?7
+             WHERE id = ?1",
+            params![annotation_id, x, y, w, h, color, z],
+        )?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("annotation {annotation_id}")));
+        }
+        Self::touch_board_for_annotation(&conn, annotation_id)?;
+        Ok(())
+    }
+
+    pub fn delete_annotation(&self, annotation_id: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM annotations WHERE id = ?1",
+            [annotation_id],
+        )?;
+        Ok(())
+    }
+
+    /// Idempotently re-insert a full annotation row (undo of delete, redo of add).
+    pub fn restore_annotation(&self, ann: &Annotation) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO annotations (id, board_id, shape, x, y, w, h, color, z)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                board_id = excluded.board_id,
+                shape = excluded.shape,
+                x = excluded.x,
+                y = excluded.y,
+                w = excluded.w,
+                h = excluded.h,
+                color = excluded.color,
+                z = excluded.z",
+            params![
+                ann.id,
+                ann.board_id,
+                ann.shape,
+                ann.x,
+                ann.y,
+                ann.w,
+                ann.h,
+                ann.color,
+                ann.z,
+            ],
+        )?;
+        Self::touch_board(&conn, &ann.board_id)?;
+        Ok(())
+    }
+
+    /// Bump `updated_at` on the board owning `item_id` (best-effort; ignores misses).
+    fn touch_board_for_item(conn: &Connection, item_id: &str) -> AppResult<()> {
+        conn.execute(
+            "UPDATE boards SET updated_at = ?2
+             WHERE id = (SELECT board_id FROM items WHERE id = ?1)",
+            params![item_id, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// Bump `updated_at` on the board owning `annotation_id`.
+    fn touch_board_for_annotation(conn: &Connection, annotation_id: &str) -> AppResult<()> {
+        conn.execute(
+            "UPDATE boards SET updated_at = ?2
+             WHERE id = (SELECT board_id FROM annotations WHERE id = ?1)",
+            params![annotation_id, now_millis()],
+        )?;
         Ok(())
     }
 }
