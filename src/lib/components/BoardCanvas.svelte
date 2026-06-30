@@ -469,6 +469,12 @@
 
   function drawCropOverlay(c: CanvasRenderingContext2D) {
     if (!crop) return;
+    // If the cropped item disappeared (deleted elsewhere / board switch / reload),
+    // tear the session down instead of stranding the overlay (review #3).
+    if (!board.items.find((i) => i.id === crop!.id)) {
+      cancelCrop();
+      return;
+    }
     const s = board.camera.scale;
     const { img, fullDst, F } = crop;
     // Faint full image (so the frame can be dragged outward).
@@ -797,9 +803,10 @@
     const hit = hitItem(w.x, w.y);
     if (hit) {
       board.select(hit.id);
-      // Snapshot z BEFORE bringToFront so one undo reverts move + raise (§2).
+      // Capture the OLD z. The raise is deferred to the first real move (see
+      // onPointerMove) so a pure select-click records nothing and never wipes
+      // the redo stack (review #1); move + raise still fold into one command.
       origGeom = { x: hit.x, y: hit.y, w: hit.w, h: hit.h, z: hit.z };
-      board.bringToFront(hit.id);
       mode = "move";
       startWorld = w;
     } else {
@@ -856,6 +863,10 @@
 
     if (!board.selectedId) return;
     if (mode === "move") {
+      // Raise z only once a real move begins (idempotent, local-only, not
+      // recorded on its own); commitGeometry folds it into the one move
+      // command on pointer-up (review #1).
+      if (dx !== 0 || dy !== 0) board.bringToFront(board.selectedId);
       board.patchItem(board.selectedId, { x: origGeom.x + dx, y: origGeom.y + dy });
       return;
     }
@@ -942,6 +953,11 @@
     }
 
     if (e.key === "Delete") {
+      // Delete during a crop session cancels the crop, not the item (review #3).
+      if (crop) {
+        cancelCrop();
+        return;
+      }
       board.removeSelected();
       return;
     }
@@ -977,6 +993,13 @@
       }
     }
   }
+
+  // Selecting the crop tool (toolbar button OR the 'c' shortcut) enters a crop
+  // session on the selected image. Without this the button only set board.tool
+  // and nothing happened (review #4). Guarded by `!crop` so it runs once.
+  $effect(() => {
+    if (board.tool === "crop" && !crop && board.isImageSelected) beginCrop();
+  });
 
   onMount(() => {
     ctx = canvas.getContext("2d");

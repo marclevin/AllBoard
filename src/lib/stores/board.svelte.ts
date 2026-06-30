@@ -6,7 +6,6 @@
 import type { Annotation, Board, BoardContents, Item, ShapeKind } from "$lib/types";
 import { PALETTE, type Tool } from "$lib/palette";
 import {
-  addAnnotation,
   assetSrc,
   cropImage,
   deleteAnnotation,
@@ -45,8 +44,11 @@ type CropRect = { x: number; y: number; w: number; h: number } | null;
 export class HistoryStack {
   undoStack = $state<Command[]>([]);
   redoStack = $state<Command[]>([]);
-  running = false;
   readonly limit = 200;
+  // Operations are serialized through a promise tail rather than dropped when
+  // busy — a commit whose effect is already applied locally must never be
+  // silently skipped, or the store and DB diverge (review #2).
+  private tail: Promise<void> = Promise.resolve();
 
   get canUndo(): boolean {
     return this.undoStack.length > 0;
@@ -55,17 +57,25 @@ export class HistoryStack {
     return this.redoStack.length > 0;
   }
 
+  /** Queue `fn` to run after any in-flight operation settles (never dropped). */
+  private enqueue(fn: () => Promise<void>): Promise<void> {
+    const next = this.tail.then(fn, fn);
+    // Swallow rejections on the tail so the chain keeps flowing; the real
+    // result/rejection is returned to the caller via `next`.
+    this.tail = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
   /** Run a fresh command: do it, then record it. IPC-first lives in redo(). */
-  async run(cmd: Command): Promise<void> {
-    if (this.running) return;
-    this.running = true;
-    try {
+  run(cmd: Command): Promise<void> {
+    return this.enqueue(async () => {
       await cmd.redo();
       this.undoStack = [...this.undoStack, cmd].slice(-this.limit);
       this.redoStack = [];
-    } finally {
-      this.running = false;
-    }
+    });
   }
 
   /** The effect was already applied (e.g. paste); just record it. */
@@ -74,32 +84,24 @@ export class HistoryStack {
     this.redoStack = [];
   }
 
-  async undo(): Promise<void> {
-    if (this.running) return;
-    const cmd = this.undoStack[this.undoStack.length - 1];
-    if (!cmd) return;
-    this.running = true;
-    try {
+  undo(): Promise<void> {
+    return this.enqueue(async () => {
+      const cmd = this.undoStack[this.undoStack.length - 1];
+      if (!cmd) return;
       await cmd.undo();
       this.undoStack = this.undoStack.slice(0, -1);
       this.redoStack = [...this.redoStack, cmd];
-    } finally {
-      this.running = false;
-    }
+    });
   }
 
-  async redo(): Promise<void> {
-    if (this.running) return;
-    const cmd = this.redoStack[this.redoStack.length - 1];
-    if (!cmd) return;
-    this.running = true;
-    try {
+  redo(): Promise<void> {
+    return this.enqueue(async () => {
+      const cmd = this.redoStack[this.redoStack.length - 1];
+      if (!cmd) return;
       await cmd.redo();
       this.redoStack = this.redoStack.slice(0, -1);
       this.undoStack = [...this.undoStack, cmd];
-    } finally {
-      this.running = false;
-    }
+    });
   }
 
   clear(): void {
@@ -343,33 +345,28 @@ class BoardStore {
     box: { x: number; y: number; w: number; h: number },
   ): Promise<void> {
     if (!this.active) return;
-    const boardId = this.active.board.id;
-    const color = this.currentColor;
+    // Build the full row client-side and persist it with ONE idempotent IPC
+    // (restoreAnnotation = upsert). The previous add+update two-step could
+    // strand an orphan row in the DB if the second call failed (review #5).
+    const z = this.annotations.reduce((m, a) => Math.max(m, a.z), 0) + 1;
+    const placed: Annotation = {
+      id: crypto.randomUUID(),
+      board_id: this.active.board.id,
+      shape,
+      x: box.x,
+      y: box.y,
+      w: box.w,
+      h: box.h,
+      color: this.currentColor,
+      z,
+    };
     try {
-      const ann = await addAnnotation(boardId, shape);
-      // The server picks a default box; persist the requested geometry + color.
-      const placed: Annotation = {
-        ...ann,
-        x: box.x,
-        y: box.y,
-        w: box.w,
-        h: box.h,
-        color,
-      };
-      await updateAnnotation(
-        placed.id,
-        placed.x,
-        placed.y,
-        placed.w,
-        placed.h,
-        placed.color,
-        placed.z,
-      );
+      await restoreAnnotation(placed);
       this._addAnnotationLocal(placed);
       this.selectAnnotation(placed.id);
       this.history.pushAlreadyDone(new AddAnnotationCommand(this, placed));
     } catch (e) {
-      this.error = String(e);
+      this.error = String(e); // nothing committed — store and DB stay in sync
     }
   }
 
@@ -394,13 +391,26 @@ class BoardStore {
   /** Recolor the selected annotation (undoable). With nothing selected, only
    * updates currentColor for the next-drawn shape. */
   async recolorSelectedAnnotation(color: string): Promise<void> {
-    this.currentColor = color;
-    if (this.selectedKind !== "annotation" || !this.selectedId) return;
+    // No annotation selected: this only sets the next-draw color.
+    if (this.selectedKind !== "annotation" || !this.selectedId) {
+      this.currentColor = color;
+      return;
+    }
     const a = this.annotations.find((x) => x.id === this.selectedId);
-    if (!a || a.color === color) return;
+    if (!a || a.color === color) {
+      this.currentColor = color;
+      return;
+    }
     const before: AnnGeom = { x: a.x, y: a.y, w: a.w, h: a.h, z: a.z, color: a.color };
     const after: AnnGeom = { ...before, color };
-    await this.history.run(new AnnotationEditCommand(this, a.id, before, after));
+    // Only adopt the new swatch colour once the recolor actually persists, so
+    // the toolbar swatch and the selected annotation never disagree (review #6).
+    try {
+      await this.history.run(new AnnotationEditCommand(this, a.id, before, after));
+      this.currentColor = color;
+    } catch {
+      /* command set board.error; leave currentColor matching the annotation */
+    }
   }
 
   // --- paste / delete (history-aware) ----------------------------------------
