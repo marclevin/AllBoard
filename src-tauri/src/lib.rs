@@ -39,6 +39,13 @@ pub fn run() {
             ipc::paste_from_clipboard,
             ipc::update_item,
             ipc::delete_item,
+            ipc::update_item_text,
+            ipc::crop_image,
+            ipc::restore_item,
+            ipc::add_annotation,
+            ipc::update_annotation,
+            ipc::delete_annotation,
+            ipc::restore_annotation,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
