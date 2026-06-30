@@ -4,9 +4,9 @@ Paste anything from your clipboard onto a freeform canvas board, annotate it, an
 
 See [DESIGN_SPEC.md](DESIGN_SPEC.md) for the full design and [BUILD_PLAN.md](BUILD_PLAN.md) for the milestone plan.
 
-## Status — M1 Paste & Place
+## Status — M2 Annotate & Edit
 
-M0 (secure offline shell + persistence) and **M1 (paste & place)** are implemented and build/type-check clean (`cargo check` + `svelte-check`). Annotation & editing (crop, highlights) land in M2.
+M0 (shell + persistence), M1 (paste & place), and **M2 (annotate & edit)** are implemented and build/type-check clean (`cargo check` + `svelte-check`), with M2 hardened by an adversarial code-review pass (6 confirmed findings fixed). Next: M3 (scratch-board polish + data-integrity).
 
 **M0 — Foundation:**
 - ✅ Tauri v2 + SvelteKit (static SPA) skeleton
@@ -21,6 +21,13 @@ M0 (secure offline shell + persistence) and **M1 (paste & place)** are implement
 - ✅ Image display via the Tauri **asset protocol** (scoped to `blobs/`)
 - ✅ Item interaction: select, drag-move, corner-resize, click-to-front z-order, delete
 - ✅ `Ctrl+V` paste · `Del` delete · `Esc` deselect, plus Paste/Delete toolbar buttons
+
+**M2 — Annotate & Edit:**
+- ✅ Editable text/link items (double-click → inline overlay; Enter commits, empty deletes)
+- ✅ Non-destructive image crop (asset-pixel crop rect; original preserved; `Crop` tool / `C`)
+- ✅ Ellipse & rectangle highlight annotations in a color-blind-safe palette (`O` / `R`), with select/move/resize/recolor/delete
+- ✅ Unified undo/redo across every action — serialized command queue, `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`
+- ✅ Toolbar: tools, color swatches, Undo/Redo
 
 ## Prerequisites
 
