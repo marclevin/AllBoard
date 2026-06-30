@@ -23,6 +23,10 @@ export interface Item {
   z: number;
   asset_id: string | null;
   text_content: string | null;
+  crop_x: number | null;
+  crop_y: number | null;
+  crop_w: number | null;
+  crop_h: number | null;
 }
 
 export interface Annotation {
